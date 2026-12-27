@@ -37,6 +37,13 @@ function runnerIpcFailure(error: unknown): SubprocessError {
   )
 }
 
+/** Whether a runner-channel operation failed because the peer already closed its end. */
+function isRunnerChannelClosed(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const code = (error as NodeJS.ErrnoException).code
+  return code === 'EPIPE' || code === 'ERR_IPC_CHANNEL_CLOSED' || code === 'ECONNRESET'
+}
+
 /** Test seams for runner launch and dynamic capability checks. */
 export interface WindowsJobInternals {
   spawn?: typeof spawn
@@ -82,6 +89,10 @@ class WindowsJobOwner implements BoundProcessOwner {
   private cancellationReason: unknown
   private cancellationReasonSet = false
   private terminationSent = false
+  private terminationIpcLost = false
+
+  /** True once a termination request found the runner's IPC endpoint already closed. */
+  get terminationChannelLost(): boolean { return this.terminationIpcLost }
 
   constructor(
     private readonly runner: RunnerProcess,
@@ -99,15 +110,25 @@ class WindowsJobOwner implements BoundProcessOwner {
     }
     if (this.terminationSent || !this.runner.connected) return
     this.terminationSent = true
-    try {
-      this.runner.send?.({ type: 'terminate' }, (error) => {
-        if (error === null || this.directResultType() !== undefined) return
-        this.failInfrastructure(error)
+    const onFailure = (error: unknown): void => {
+      if (error === null || this.directResultType() !== undefined) return
+      if (isRunnerChannelClosed(error)) {
+        // The target can exit as soon as the control channel closes, so the runner
+        // may finish and disconnect while this host's event loop is stalled. A
+        // send can then still throw EPIPE before `connected` flips. The runner is
+        // already gone (or is killed below as a fallback), and its Job handle
+        // closes with it, so the managed range ends without further signalling.
+        this.terminationIpcLost = true
         this.terminateForHostExit()
-      })
-    } catch (error) {
+        return
+      }
       this.failInfrastructure(error)
       this.terminateForHostExit()
+    }
+    try {
+      this.runner.send?.({ type: 'terminate' }, onFailure)
+    } catch (error) {
+      onFailure(error)
     }
   }
 
@@ -177,7 +198,21 @@ export function launchWindowsJob(
         return
       }
       // The private IPC result may arrive after the process-exit notification.
-      if (!ipcDisconnected) return
+      if (!ipcDisconnected && !owner.terminationChannelLost) return
+    }
+    if (owner.terminationChannelLost) {
+      // Termination was requested after the runner closed its IPC endpoint. The
+      // runner process is gone, so Windows closed its Job handle and no process
+      // in the managed range survives. A missing result frame is not a cleanup
+      // failure; report the empty range and reject only the unneeded direct result.
+      rangeExit.resolve()
+      if (directResultType === undefined) {
+        direct.reject(new SubprocessError(
+          `subprocess-local: Windows Job runner IPC closed during termination (runner exit code ${String(exitCode)}, signal ${String(signal)})`,
+          'SUBPROCESS_RUNNER_IPC_FAILED',
+        ))
+      }
+      return
     }
     const status = signal !== null
       ? `signal ${signal}`
