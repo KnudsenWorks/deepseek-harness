@@ -476,6 +476,35 @@ describe('Windows parent runner contract', () => {
     await expect(handle.waitForExit()).resolves.toBe(true)
   })
 
+  it('settles the range when termination races a closed Windows runner IPC endpoint', async () => {
+    // Synchronous EPIPE on the terminate write; the queued target-exit frame still arrives.
+    const lateResult = new FakeChild()
+    lateResult.throwOnSendCall = 2
+    lateResult.sendThrown = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+    const late = launch(lateResult)
+    late.result.owner.signal('SIGTERM')
+    expect(lateResult.killed).toEqual(['SIGKILL'])
+    lateResult.emit('message', { type: 'target-exit', exitCode: 0 })
+    await expect(late.result.direct).resolves.toEqual({ exitCode: 0, signal: null })
+    lateResult.connected = false
+    lateResult.exit(null, 'SIGKILL')
+    await expect(late.result.owner.waitForExit()).resolves.toBeUndefined()
+
+    // Asynchronous EPIPE callback; no result frame is delivered at all.
+    const lostResult = new FakeChild()
+    lostResult.deferSendCallbacks = true
+    const lost = launch(lostResult)
+    lostResult.deliverNextSend(null)
+    lost.result.owner.signal('SIGTERM')
+    lostResult.deliverNextSend(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+    await Promise.resolve()
+    expect(lostResult.killed).toEqual(['SIGKILL'])
+    lostResult.connected = false
+    lostResult.exit(null, 'SIGKILL')
+    await expect(lost.result.direct).rejects.toMatchObject({ name: 'SubprocessError', code: 'SUBPROCESS_RUNNER_IPC_FAILED' })
+    await expect(lost.result.owner.waitForExit()).resolves.toBeUndefined()
+  })
+
   it('uses synchronous runner termination for host exit and isolates repeated control', () => {
     const { child, result } = launch()
     result.owner.signal('SIGTERM', new Error('first'))
